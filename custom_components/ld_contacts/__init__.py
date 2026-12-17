@@ -16,8 +16,10 @@ from typing import Any
 import voluptuous as vol
 from aiohttp import web
 
+from homeassistant import config_entries
 from homeassistant.components import panel_custom, websocket_api
 from homeassistant.components.http import HomeAssistantView, StaticPathConfig
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
@@ -266,8 +268,8 @@ async def _async_register_panel(hass: HomeAssistant) -> None:
         _LOGGER.exception("LD Contacts: pannello laterale non registrato")
 
 
-async def async_setup(hass: HomeAssistant, config: dict) -> bool:
-    """Carica i contatti salvati, registra le API, il servizio ld_contacts.update_contact e il pannello."""
+async def _async_setup_once(hass: HomeAssistant) -> None:
+    """Carica i contatti salvati e registra API, pannello e servizio. Si chiama una sola volta."""
     data = LdContacts(hass)
     await data.async_load()
     hass.data[DOMAIN] = data
@@ -295,6 +297,29 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
         await data.async_save()
 
     hass.services.async_register(DOMAIN, SERVICE_UPDATE, handle_update, schema=UPDATE_SCHEMA)
-    data.publish_state()
-    _LOGGER.info("LD Contacts pronto: %d contatti", len(data.contacts))
+
+
+async def async_setup(hass: HomeAssistant, config: dict) -> bool:
+    """Con la riga «ld_contacts:» nel configuration.yaml avvia la configurazione, se non è già fatta."""
+    if DOMAIN in config:
+        hass.async_create_task(
+            hass.config_entries.flow.async_init(
+                DOMAIN, context={"source": config_entries.SOURCE_IMPORT}, data={}
+            )
+        )
+    return True
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Attiva LD Contacts dalla voce creata in «Aggiungi integrazione»."""
+    if DOMAIN not in hass.data:
+        await _async_setup_once(hass)
+    hass.data[DOMAIN].publish_state()
+    _LOGGER.info("LD Contacts pronto: %d contatti", len(hass.data[DOMAIN].contacts))
+    return True
+
+
+async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Alla disattivazione toglie il sensore; API e pannello restano registrati fino al riavvio."""
+    hass.states.async_remove(f"sensor.{DOMAIN}")
     return True

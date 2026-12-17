@@ -1,0 +1,13 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "LD Contacts",
+        "description": "Turns on the phone address book (NaviSIP app) in Home Assistant. Nothing to enter."
+      }
+    },
+    "abort": {
+      "already_configured": "Already set up."
+    }
+  }
+}

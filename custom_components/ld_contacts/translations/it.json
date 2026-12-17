@@ -1,0 +1,13 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "LD Contacts",
+        "description": "Attiva la rubrica del telefono (app NaviSIP) in Home Assistant. Non c'è niente da inserire."
+      }
+    },
+    "abort": {
+      "already_configured": "Già configurato."
+    }
+  }
+}
