@@ -51,8 +51,11 @@ def _write_photo(path: Path, body: bytes) -> None:
     path.write_bytes(body)
 
 
-def _remove_photo(path: Path) -> None:
-    path.unlink(missing_ok=True)
+def _remove_photos(paths: list[Path]) -> None:
+    """Toglie le foto che esistono; una sola chiamata per tutta la sincronizzazione."""
+    for path in paths:
+        if path.exists():
+            path.unlink(missing_ok=True)
 
 
 class LdContacts:
@@ -111,6 +114,7 @@ class PushView(_LdView):
         body = await request.json()
         data = self.data
         ids = {str(i) for i in body.get("ids", []) if ID_RE.match(str(i))}
+        no_photo: list[Path] = []
 
         for item in body.get("contacts", []):
             cid = str(item.get("id", ""))
@@ -129,13 +133,16 @@ class PushView(_LdView):
                 "photo": has_photo,
             }
             if not has_photo:
-                await data.hass.async_add_executor_job(_remove_photo, data.photo_path(cid))
+                no_photo.append(data.photo_path(cid))
 
         # cancellati sul telefono: via anche qui. Senza elenco (vuoto) non cancello niente.
         if ids:
             for cid in [c for c in data.contacts if c not in ids]:
                 del data.contacts[cid]
-                await data.hass.async_add_executor_job(_remove_photo, data.photo_path(cid))
+                no_photo.append(data.photo_path(cid))
+
+        if no_photo:
+            await data.hass.async_add_executor_job(_remove_photos, no_photo)
 
         data.last_sync = time.strftime("%Y-%m-%d %H:%M:%S")
         await data.async_save()
@@ -180,12 +187,20 @@ class PhotoView(_LdView):
     async def put(self, request: web.Request, cid: str) -> web.Response:
         if not ID_RE.match(cid):
             return web.Response(status=400)
+        if cid not in self.data.contacts:
+            # una foto si associa solo a un contatto che c'è nel telefono
+            return web.Response(status=404)
         body = await request.read()
         if not body:
             return web.Response(status=400)
         if len(body) > MAX_PHOTO_BYTES:
             return web.Response(status=413)
         await self.data.hass.async_add_executor_job(_write_photo, self.data.photo_path(cid), body)
+        # il contatto può essere sparito nel frattempo (sync dal telefono): in quel caso non c'è niente da aggiornare
+        contact = self.data.contacts.get(cid)
+        if contact is not None and not contact.get("photo"):
+            contact["photo"] = True
+            await self.data.async_save()  # salva e aggiorna il sensore (con_foto)
         return self.json({"ok": True})
 
 
