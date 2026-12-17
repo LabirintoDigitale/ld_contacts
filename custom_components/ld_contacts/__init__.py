@@ -1,7 +1,8 @@
 """LD Contacts: la rubrica del telefono (app NaviSIP) dentro Home Assistant, nei due sensi.
 
-Il telefono manda i contatti che sono cambiati e le foto quando cambiano (API /api/ld_contacts/...).
-Le modifiche fatte qui con il servizio ld_contacts.update_contact tornano sul telefono al giro successivo.
+Ogni rubrica appartiene a un utente di Home Assistant: l'utente è quello del token con cui l'app
+sincronizza (API /api/ld_contacts/...). Ogni utente vede solo la sua rubrica.
+Le modifiche fatte con il servizio ld_contacts.update_contact tornano sul telefono al giro successivo.
 Non si creano né si cancellano contatti da Home Assistant: quelli li decide il telefono.
 """
 
@@ -31,18 +32,23 @@ _LOGGER = logging.getLogger(__name__)
 # Nessuna opzione in configuration.yaml: basta la riga «ld_contacts:».
 CONFIG_SCHEMA = cv.empty_config_schema(DOMAIN)
 
-STORE_VERSION = 1
+# versione 2: i contatti sono raggruppati per utente (id utente di Home Assistant)
+STORE_VERSION = 2
+# contatti salvati dalla versione 1 (senza utente): vanno al primo utente che sincronizza
+LEGACY_OWNER = "_legacy"
 SERVICE_UPDATE = "update_contact"
 # id del contatto nel telefono: sono numeri (l'id grezzo della rubrica Android)
 ID_RE = re.compile(r"^\d{1,20}$")
 MAX_PHOTO_BYTES = 2_000_000
 PANEL_URL_PATH = "ld_contacts"
 PANEL_URL_PATH_JS = "/ld_contacts_panel/ld-contacts-panel.js"
-PANEL_VERSION = "1.0.2"
+PANEL_VERSION = "1.0.5"
 
 UPDATE_SCHEMA = vol.Schema(
     {
         vol.Required("id"): cv.string,
+        # utente a cui appartiene la rubrica; se manca si usa l'utente che chiama il servizio
+        vol.Optional("user"): cv.string,
         vol.Required("data"): dict,
     }
 )
@@ -64,9 +70,21 @@ def _remove_photos(paths: list[Path]) -> None:
             path.unlink(missing_ok=True)
 
 
-class LdContacts:
-    """Stato condiviso: i contatti (id del telefono -> dati), salvati nello storage di Home Assistant.
+def _move_dir(src: Path, dst: Path) -> None:
+    if src.exists() and not dst.exists():
+        src.rename(dst)
 
+
+def _owner_id(request: web.Request) -> str | None:
+    """L'utente di Home Assistant del token con cui arriva la richiesta."""
+    user = request.get("hass_user")
+    return user.id if user is not None else None
+
+
+class LdContacts:
+    """Stato condiviso: le rubriche per utente, salvate nello storage di Home Assistant.
+
+    contacts: {id utente: {id del telefono: contatto}}
     Ogni contatto: {"data": {...}, "rev": ms, "origin": "phone" | "ha", "photo": bool}.
     «rev» è l'ora dell'ultima modifica (del telefono, o di Home Assistant se origin è "ha").
     """
@@ -74,32 +92,50 @@ class LdContacts:
     def __init__(self, hass: HomeAssistant) -> None:
         self.hass = hass
         self.store: Store = Store(hass, STORE_VERSION, DOMAIN)
-        self.contacts: dict[str, dict[str, Any]] = {}
-        self.photo_dir = Path(hass.config.path(DOMAIN, "photos"))
+        self.contacts: dict[str, dict[str, dict[str, Any]]] = {}
+        self.names: dict[str, str] = {}
+        self.photo_root = Path(hass.config.path(DOMAIN, "photos"))
         self.last_sync = ""
 
     async def async_load(self) -> None:
         stored = await self.store.async_load() or {}
-        self.contacts = stored.get("contacts", {})
+        raw = stored.get("contacts", {})
+        # formato della versione 1: un solo elenco di contatti, senza utente
+        if raw and any(isinstance(v, dict) and "data" in v for v in raw.values()):
+            raw = {LEGACY_OWNER: raw}
+        self.contacts = raw
+        self.names = stored.get("names", {})
 
     async def async_save(self) -> None:
-        await self.store.async_save({"contacts": self.contacts})
+        await self.store.async_save({"contacts": self.contacts, "names": self.names})
         self.publish_state()
 
-    def photo_path(self, cid: str) -> Path:
-        return self.photo_dir / f"{cid}.jpg"
+    def of(self, owner: str) -> dict[str, dict[str, Any]]:
+        """La rubrica di un utente (vuota se non ne ha ancora)."""
+        return self.contacts.setdefault(owner, {})
+
+    def adopt_legacy(self, owner: str) -> bool:
+        """Dalla versione 1: la rubrica senza utente passa al primo utente che sincronizza."""
+        if LEGACY_OWNER in self.contacts and owner != LEGACY_OWNER and not self.contacts.get(owner):
+            self.contacts[owner] = self.contacts.pop(LEGACY_OWNER)
+            return True
+        return False
+
+    def photo_path(self, owner: str, cid: str) -> Path:
+        return self.photo_root / owner / f"{cid}.jpg"
 
     def publish_state(self) -> None:
-        ha_edits = sum(1 for c in self.contacts.values() if c.get("origin") == "ha")
+        everyone = [c for mine in self.contacts.values() for c in mine.values()]
         self.hass.states.async_set(
             f"sensor.{DOMAIN}",
-            str(len(self.contacts)),
+            str(len(everyone)),
             {
                 "friendly_name": "Contatti LD",
                 "icon": "mdi:contacts",
-                "modifiche_da_ha": ha_edits,
+                "modifiche_da_ha": sum(1 for c in everyone if c.get("origin") == "ha"),
                 "ultima_sincronizzazione": self.last_sync,
-                "con_foto": sum(1 for c in self.contacts.values() if c.get("photo")),
+                "con_foto": sum(1 for c in everyone if c.get("photo")),
+                "utenti": sum(1 for mine in self.contacts.values() if mine),
             },
         )
 
@@ -118,8 +154,18 @@ class PushView(_LdView):
     name = "api:ld_contacts:push"
 
     async def post(self, request: web.Request) -> web.Response:
-        body = await request.json()
+        owner = _owner_id(request)
+        if owner is None:
+            return web.Response(status=401)
         data = self.data
+        data.names[owner] = request["hass_user"].name or ""
+        if data.adopt_legacy(owner):
+            await data.hass.async_add_executor_job(
+                _move_dir, data.photo_root / LEGACY_OWNER, data.photo_root / owner
+            )
+        mine = data.of(owner)
+
+        body = await request.json()
         ids = {str(i) for i in body.get("ids", []) if ID_RE.match(str(i))}
         no_photo: list[Path] = []
 
@@ -128,32 +174,32 @@ class PushView(_LdView):
             if not ID_RE.match(cid):
                 continue
             rev = int(item.get("rev", 0))
-            old = data.contacts.get(cid)
+            old = mine.get(cid)
             if old and old.get("origin") == "ha" and old.get("rev", 0) > rev:
                 # modificato in Home Assistant dopo: resta la versione di Home Assistant
                 continue
             has_photo = bool(item.get("photo"))
-            data.contacts[cid] = {
+            mine[cid] = {
                 "data": item.get("data", {}),
                 "rev": rev,
                 "origin": "phone",
                 "photo": has_photo,
             }
             if not has_photo:
-                no_photo.append(data.photo_path(cid))
+                no_photo.append(data.photo_path(owner, cid))
 
         # cancellati sul telefono: via anche qui. Senza elenco (vuoto) non cancello niente.
         if ids:
-            for cid in [c for c in data.contacts if c not in ids]:
-                del data.contacts[cid]
-                no_photo.append(data.photo_path(cid))
+            for cid in [c for c in mine if c not in ids]:
+                del mine[cid]
+                no_photo.append(data.photo_path(owner, cid))
 
         if no_photo:
             await data.hass.async_add_executor_job(_remove_photos, no_photo)
 
         data.last_sync = time.strftime("%Y-%m-%d %H:%M:%S")
         await data.async_save()
-        return self.json({"ok": True, "contacts": len(data.contacts)})
+        return self.json({"ok": True, "contacts": len(mine)})
 
 
 class ChangesView(_LdView):
@@ -163,13 +209,16 @@ class ChangesView(_LdView):
     name = "api:ld_contacts:changes"
 
     async def get(self, request: web.Request) -> web.Response:
+        owner = _owner_id(request)
+        if owner is None:
+            return web.Response(status=401)
         try:
             since = int(request.query.get("since", "0"))
         except ValueError:
             since = 0
         out = [
             {"id": cid, "rev": c.get("rev", 0), "data": c.get("data", {})}
-            for cid, c in self.data.contacts.items()
+            for cid, c in self.data.of(owner).items()
             if c.get("origin") == "ha" and c.get("rev", 0) > since
         ]
         return self.json({"contacts": out, "now": _now_ms()})
@@ -182,9 +231,12 @@ class PhotoView(_LdView):
     name = "api:ld_contacts:photo"
 
     async def get(self, request: web.Request, cid: str) -> web.Response:
+        owner = _owner_id(request)
+        if owner is None:
+            return web.Response(status=401)
         if not ID_RE.match(cid):
             return web.Response(status=400)
-        path = self.data.photo_path(cid)
+        path = self.data.photo_path(owner, cid)
         hass = self.data.hass
         if not await hass.async_add_executor_job(path.exists):
             return web.Response(status=404)
@@ -192,19 +244,24 @@ class PhotoView(_LdView):
         return web.Response(body=body, content_type="image/jpeg")
 
     async def put(self, request: web.Request, cid: str) -> web.Response:
+        owner = _owner_id(request)
+        if owner is None:
+            return web.Response(status=401)
         if not ID_RE.match(cid):
             return web.Response(status=400)
-        if cid not in self.data.contacts:
-            # una foto si associa solo a un contatto che c'è nel telefono
+        if cid not in self.data.of(owner):
+            # una foto si associa solo a un contatto che c'è nella rubrica di questo utente
             return web.Response(status=404)
         body = await request.read()
         if not body:
             return web.Response(status=400)
         if len(body) > MAX_PHOTO_BYTES:
             return web.Response(status=413)
-        await self.data.hass.async_add_executor_job(_write_photo, self.data.photo_path(cid), body)
+        await self.data.hass.async_add_executor_job(
+            _write_photo, self.data.photo_path(owner, cid), body
+        )
         # il contatto può essere sparito nel frattempo (sync dal telefono): in quel caso non c'è niente da aggiornare
-        contact = self.data.contacts.get(cid)
+        contact = self.data.of(owner).get(cid)
         if contact is not None and not contact.get("photo"):
             contact["photo"] = True
             await self.data.async_save()  # salva e aggiorna il sensore (con_foto)
@@ -221,10 +278,14 @@ def _display_name(d: dict[str, Any]) -> str:
 @websocket_api.websocket_command({vol.Required("type"): "ld_contacts/list"})
 @callback
 def ws_list(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
-    """Elenco dei contatti per il pannello laterale, in ordine di nome."""
+    """Elenco dei contatti dell'utente che apre il pannello, in ordine di nome."""
     data: LdContacts = hass.data[DOMAIN]
+    user = connection.user
+    if user is None:
+        connection.send_error(msg["id"], "no_user", "Serve un utente di Home Assistant")
+        return
     rows = []
-    for cid, c in data.contacts.items():
+    for cid, c in data.contacts.get(user.id, {}).items():
         d = c.get("data", {})
         rows.append(
             {
@@ -239,7 +300,10 @@ def ws_list(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg
             }
         )
     rows.sort(key=lambda r: r["name"].casefold())
-    connection.send_result(msg["id"], {"contacts": rows, "last_sync": data.last_sync})
+    connection.send_result(
+        msg["id"],
+        {"contacts": rows, "last_sync": data.last_sync, "utente": user.name or ""},
+    )
 
 
 async def _async_register_panel(hass: HomeAssistant) -> None:
@@ -269,7 +333,7 @@ async def _async_register_panel(hass: HomeAssistant) -> None:
 
 
 async def _async_setup_once(hass: HomeAssistant) -> None:
-    """Carica i contatti salvati e registra API, pannello e servizio. Si chiama una sola volta."""
+    """Carica le rubriche e registra API, pannello e servizio. Si chiama una sola volta."""
     data = LdContacts(hass)
     await data.async_load()
     hass.data[DOMAIN] = data
@@ -280,15 +344,21 @@ async def _async_setup_once(hass: HomeAssistant) -> None:
     await _async_register_panel(hass)
 
     async def handle_update(call: ServiceCall) -> None:
+        owner = str(call.data.get("user") or call.context.user_id or "")
+        if not owner:
+            raise HomeAssistantError(
+                "Indica la rubrica con «user» (id utente), oppure chiama il servizio da un utente di Home Assistant"
+            )
         cid = str(call.data["id"])
-        old = data.contacts.get(cid)
+        mine = data.of(owner)
+        old = mine.get(cid)
         if old is None:
             raise HomeAssistantError(
-                f"Contatto {cid} non trovato: si modificano solo i contatti che ci sono nel telefono"
+                f"Contatto {cid} non trovato nella rubrica di questo utente: si modificano solo i contatti che ci sono nel telefono"
             )
         # i campi passati sostituiscono quelli di prima (le liste, come «phones», vanno passate per intero)
         merged = {**old.get("data", {}), **call.data["data"]}
-        data.contacts[cid] = {
+        mine[cid] = {
             "data": merged,
             "rev": _now_ms(),
             "origin": "ha",
@@ -315,7 +385,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if DOMAIN not in hass.data:
         await _async_setup_once(hass)
     hass.data[DOMAIN].publish_state()
-    _LOGGER.info("LD Contacts pronto: %d contatti", len(hass.data[DOMAIN].contacts))
+    _LOGGER.info("LD Contacts pronto: %d rubriche", len(hass.data[DOMAIN].contacts))
     return True
 
 

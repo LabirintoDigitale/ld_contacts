@@ -26,6 +26,12 @@ Installazione a mano: copia `custom_components/ld_contacts` in `/config/custom_c
 - Le foto restano in `/config/ld_contacts/photos/<id>.jpg`, e si leggono solo con il token
   (`/api/ld_contacts/photo/<id>`).
 
+## Più utenti
+
+Ogni rubrica appartiene all'utente di Home Assistant con cui l'app sincronizza (il token): l'app non deve dichiarare il nome, lo capisce Home Assistant. Ogni utente vede nel pannello solo la propria rubrica, e le rubriche di utenti diversi restano separate anche con lo stesso id del telefono.
+
+Il servizio `ld_contacts.update_contact` lavora sulla rubrica di chi lo chiama. Da un'automazione o uno script, aggiungi `user` con l'id utente.
+
 ## Modificare un contatto da Home Assistant
 
 Si chiama il servizio con l'id del contatto (il numero che lo identifica nel telefono) e i campi da cambiare.

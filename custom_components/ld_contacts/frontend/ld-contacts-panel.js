@@ -114,6 +114,7 @@ class LdContactsPanel extends HTMLElement {
       const res = await this._hass.callWS({ type: "ld_contacts/list" });
       this._contacts = res.contacts || [];
       this._lastSync = res.last_sync || "";
+      this._user = res.utente || "";
       this._loaded = true;
       this._error = "";
     } catch (err) {
@@ -135,7 +136,9 @@ class LdContactsPanel extends HTMLElement {
 
   _render() {
     if (!this._built) return;
-    this._syncLabel.textContent = this._lastSync ? `ultima sincronizzazione ${this._lastSync}` : "";
+    const who = this._user ? `rubrica di ${this._user}` : "";
+    const when = this._lastSync ? `ultima sincronizzazione ${this._lastSync}` : "";
+    this._syncLabel.textContent = [who, when].filter(Boolean).join(" · ");
     this._body.textContent = "";
 
     if (this._error) {
