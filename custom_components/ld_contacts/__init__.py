@@ -94,6 +94,7 @@ class LdContacts:
             str(len(self.contacts)),
             {
                 "friendly_name": "Contatti LD",
+                "icon": "mdi:contacts",
                 "modifiche_da_ha": ha_edits,
                 "ultima_sincronizzazione": self.last_sync,
                 "con_foto": sum(1 for c in self.contacts.values() if c.get("photo")),
