@@ -20,6 +20,7 @@ Installazione a mano: copia `custom_components/ld_contacts` in `/config/custom_c
 
 ## Cosa si vede in Home Assistant
 
+- Nella barra laterale compare **Contatti LD**: l'elenco dei contatti, con ricerca per nome, numero o email, e il dettaglio di quello selezionato.
 - `sensor.ld_contacts`: numero di contatti. Gli attributi dicono quante modifiche sono partite da Home Assistant,
   quanti hanno la foto e quando è stata l'ultima sincronizzazione.
 - Le foto restano in `/config/ld_contacts/photos/<id>.jpg`, e si leggono solo con il token

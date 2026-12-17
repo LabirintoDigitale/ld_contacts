@@ -16,8 +16,9 @@ from typing import Any
 import voluptuous as vol
 from aiohttp import web
 
-from homeassistant.components.http import HomeAssistantView
-from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.components import panel_custom, websocket_api
+from homeassistant.components.http import HomeAssistantView, StaticPathConfig
+from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.storage import Store
@@ -33,6 +34,9 @@ SERVICE_UPDATE = "update_contact"
 # id del contatto nel telefono: sono numeri (l'id grezzo della rubrica Android)
 ID_RE = re.compile(r"^\d{1,20}$")
 MAX_PHOTO_BYTES = 2_000_000
+PANEL_URL_PATH = "ld_contacts"
+PANEL_URL_PATH_JS = "/ld_contacts_panel/ld-contacts-panel.js"
+PANEL_VERSION = "1.0.2"
 
 UPDATE_SCHEMA = vol.Schema(
     {
@@ -204,8 +208,65 @@ class PhotoView(_LdView):
         return self.json({"ok": True})
 
 
+def _display_name(d: dict[str, Any]) -> str:
+    if d.get("name"):
+        return str(d["name"])
+    full = " ".join(str(p) for p in (d.get("given"), d.get("family")) if p)
+    return full or "(senza nome)"
+
+
+@websocket_api.websocket_command({vol.Required("type"): "ld_contacts/list"})
+@callback
+def ws_list(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    """Elenco dei contatti per il pannello laterale, in ordine di nome."""
+    data: LdContacts = hass.data[DOMAIN]
+    rows = []
+    for cid, c in data.contacts.items():
+        d = c.get("data", {})
+        rows.append(
+            {
+                "id": cid,
+                "name": _display_name(d),
+                "phones": [p.get("number", "") for p in d.get("phones", []) if isinstance(p, dict)],
+                "emails": [e.get("address", "") for e in d.get("emails", []) if isinstance(e, dict)],
+                "company": d.get("company", ""),
+                "photo": bool(c.get("photo")),
+                "origin": c.get("origin", "phone"),
+                "data": d,
+            }
+        )
+    rows.sort(key=lambda r: r["name"].casefold())
+    connection.send_result(msg["id"], {"contacts": rows, "last_sync": data.last_sync})
+
+
+async def _async_register_panel(hass: HomeAssistant) -> None:
+    """Voce «Contatti LD» nella barra laterale. Un errore qui non deve fermare l'integrazione."""
+    try:
+        websocket_api.async_register_command(hass, ws_list)
+        await hass.http.async_register_static_paths(
+            [
+                StaticPathConfig(
+                    PANEL_URL_PATH_JS,
+                    str(Path(__file__).parent / "frontend" / "ld-contacts-panel.js"),
+                    False,
+                )
+            ]
+        )
+        await panel_custom.async_register_panel(
+            hass,
+            webcomponent_name="ld-contacts-panel",
+            frontend_url_path=PANEL_URL_PATH,
+            module_url=f"{PANEL_URL_PATH_JS}?v={PANEL_VERSION}",
+            sidebar_title="Contatti LD",
+            sidebar_icon="mdi:contacts",
+            require_admin=False,
+        )
+    except Exception:  # noqa: BLE001
+        _LOGGER.exception("LD Contacts: pannello laterale non registrato")
+
+
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
-    """Carica i contatti salvati, registra le API e il servizio ld_contacts.update_contact."""
+    """Carica i contatti salvati, registra le API, il servizio ld_contacts.update_contact e il pannello."""
     data = LdContacts(hass)
     await data.async_load()
     hass.data[DOMAIN] = data
@@ -213,6 +274,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     hass.http.register_view(PushView(data))
     hass.http.register_view(ChangesView(data))
     hass.http.register_view(PhotoView(data))
+    await _async_register_panel(hass)
 
     async def handle_update(call: ServiceCall) -> None:
         cid = str(call.data["id"])
