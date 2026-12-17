@@ -1,1 +1,58 @@
-# ld_contacts
+# LD Contacts per Home Assistant
+
+Integrazione per Home Assistant che tiene la rubrica dell'app NaviSIP (Android) in Home Assistant, nei due sensi.
+
+## Installazione con HACS
+
+1. In HACS → menu (⋮) → **Repository personalizzati**: aggiungi `https://github.com/LabirintoDigitale/ld_contacts`, categoria **Integrazione**.
+2. Cerca «LD Contacts» in HACS e installala.
+3. Riavvia Home Assistant.
+4. Aggiungi a `configuration.yaml`:
+
+   ```yaml
+   ld_contacts:
+   ```
+
+5. Riavvia di nuovo Home Assistant.
+6. Nell'app NaviSIP: Configurazione → Home Assistant → **Rubrica: spenta (tocca per attivare)**.
+
+Installazione a mano: copia `custom_components/ld_contacts` in `/config/custom_components/`.
+
+## Cosa si vede in Home Assistant
+
+- `sensor.ld_contacts`: numero di contatti. Gli attributi dicono quante modifiche sono partite da Home Assistant,
+  quanti hanno la foto e quando è stata l'ultima sincronizzazione.
+- Le foto restano in `/config/ld_contacts/photos/<id>.jpg`, e si leggono solo con il token
+  (`/api/ld_contacts/photo/<id>`).
+
+## Modificare un contatto da Home Assistant
+
+Si chiama il servizio con l'id del contatto (il numero che lo identifica nel telefono) e i campi da cambiare.
+Ogni campo passato sostituisce quello di prima: le liste (come `phones`) vanno passate per intero.
+
+```yaml
+service: ld_contacts.update_contact
+data:
+  id: "42"
+  data:
+    name: "Mario Rossi"
+    phones:
+      - number: "+39 333 1234567"
+        type: 2
+        label: ""
+```
+
+Il tipo del numero segue Android: 1 casa, 2 cellulare, 3 lavoro (vedi `ContactsContract.CommonDataKinds.Phone`).
+
+## Campi di un contatto
+
+`name`, `given`, `family`, `prefix`, `middle`, `suffix`, `nickname`, `company`, `title`, `department`,
+`notes`, `phones` (number, type, label), `emails` (address, type, label), `addresses` (formatted, street,
+pobox, neighborhood, city, region, postcode, country, type, label), `websites` (url),
+`events` (date, type, label), `im` (protocol, data, label), `relations` (name, type, label).
+
+## Note
+
+- È un trasferimento in chiaro sulla rete di casa, verso il tuo Home Assistant: non passa per servizi esterni.
+- Le foto sono ridotte a 256 px in JPEG.
+- La sincronizzazione parte quando la rubrica cambia (con un ritardo di qualche secondo) e ogni 10 minuti.

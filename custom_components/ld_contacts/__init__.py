@@ -1,0 +1,222 @@
+"""LD Contacts: la rubrica del telefono (app NaviSIP) dentro Home Assistant, nei due sensi.
+
+Il telefono manda i contatti che sono cambiati e le foto quando cambiano (API /api/ld_contacts/...).
+Le modifiche fatte qui con il servizio ld_contacts.update_contact tornano sul telefono al giro successivo.
+Non si creano né si cancellano contatti da Home Assistant: quelli li decide il telefono.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+import time
+from pathlib import Path
+from typing import Any
+
+import voluptuous as vol
+from aiohttp import web
+
+from homeassistant.components.http import HomeAssistantView
+from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.storage import Store
+
+DOMAIN = "ld_contacts"
+_LOGGER = logging.getLogger(__name__)
+
+# Nessuna opzione in configuration.yaml: basta la riga «ld_contacts:».
+CONFIG_SCHEMA = cv.empty_config_schema(DOMAIN)
+
+STORE_VERSION = 1
+SERVICE_UPDATE = "update_contact"
+# id del contatto nel telefono: sono numeri (l'id grezzo della rubrica Android)
+ID_RE = re.compile(r"^\d{1,20}$")
+MAX_PHOTO_BYTES = 2_000_000
+
+UPDATE_SCHEMA = vol.Schema(
+    {
+        vol.Required("id"): cv.string,
+        vol.Required("data"): dict,
+    }
+)
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def _write_photo(path: Path, body: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(body)
+
+
+def _remove_photo(path: Path) -> None:
+    path.unlink(missing_ok=True)
+
+
+class LdContacts:
+    """Stato condiviso: i contatti (id del telefono -> dati), salvati nello storage di Home Assistant.
+
+    Ogni contatto: {"data": {...}, "rev": ms, "origin": "phone" | "ha", "photo": bool}.
+    «rev» è l'ora dell'ultima modifica (del telefono, o di Home Assistant se origin è "ha").
+    """
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        self.hass = hass
+        self.store: Store = Store(hass, STORE_VERSION, DOMAIN)
+        self.contacts: dict[str, dict[str, Any]] = {}
+        self.photo_dir = Path(hass.config.path(DOMAIN, "photos"))
+        self.last_sync = ""
+
+    async def async_load(self) -> None:
+        stored = await self.store.async_load() or {}
+        self.contacts = stored.get("contacts", {})
+
+    async def async_save(self) -> None:
+        await self.store.async_save({"contacts": self.contacts})
+        self.publish_state()
+
+    def photo_path(self, cid: str) -> Path:
+        return self.photo_dir / f"{cid}.jpg"
+
+    def publish_state(self) -> None:
+        ha_edits = sum(1 for c in self.contacts.values() if c.get("origin") == "ha")
+        self.hass.states.async_set(
+            f"sensor.{DOMAIN}",
+            str(len(self.contacts)),
+            {
+                "friendly_name": "Contatti LD",
+                "modifiche_da_ha": ha_edits,
+                "ultima_sincronizzazione": self.last_sync,
+                "con_foto": sum(1 for c in self.contacts.values() if c.get("photo")),
+            },
+        )
+
+
+class _LdView(HomeAssistantView):
+    requires_auth = True
+
+    def __init__(self, data: LdContacts) -> None:
+        self.data = data
+
+
+class PushView(_LdView):
+    """POST /api/ld_contacts/push: i contatti cambiati e l'elenco completo degli id del telefono."""
+
+    url = "/api/ld_contacts/push"
+    name = "api:ld_contacts:push"
+
+    async def post(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        data = self.data
+        ids = {str(i) for i in body.get("ids", []) if ID_RE.match(str(i))}
+
+        for item in body.get("contacts", []):
+            cid = str(item.get("id", ""))
+            if not ID_RE.match(cid):
+                continue
+            rev = int(item.get("rev", 0))
+            old = data.contacts.get(cid)
+            if old and old.get("origin") == "ha" and old.get("rev", 0) > rev:
+                # modificato in Home Assistant dopo: resta la versione di Home Assistant
+                continue
+            has_photo = bool(item.get("photo"))
+            data.contacts[cid] = {
+                "data": item.get("data", {}),
+                "rev": rev,
+                "origin": "phone",
+                "photo": has_photo,
+            }
+            if not has_photo:
+                await data.hass.async_add_executor_job(_remove_photo, data.photo_path(cid))
+
+        # cancellati sul telefono: via anche qui. Senza elenco (vuoto) non cancello niente.
+        if ids:
+            for cid in [c for c in data.contacts if c not in ids]:
+                del data.contacts[cid]
+                await data.hass.async_add_executor_job(_remove_photo, data.photo_path(cid))
+
+        data.last_sync = time.strftime("%Y-%m-%d %H:%M:%S")
+        await data.async_save()
+        return self.json({"ok": True, "contacts": len(data.contacts)})
+
+
+class ChangesView(_LdView):
+    """GET /api/ld_contacts/changes?since=ms: le modifiche fatte in Home Assistant dopo quel momento."""
+
+    url = "/api/ld_contacts/changes"
+    name = "api:ld_contacts:changes"
+
+    async def get(self, request: web.Request) -> web.Response:
+        try:
+            since = int(request.query.get("since", "0"))
+        except ValueError:
+            since = 0
+        out = [
+            {"id": cid, "rev": c.get("rev", 0), "data": c.get("data", {})}
+            for cid, c in self.data.contacts.items()
+            if c.get("origin") == "ha" and c.get("rev", 0) > since
+        ]
+        return self.json({"contacts": out, "now": _now_ms()})
+
+
+class PhotoView(_LdView):
+    """GET e PUT /api/ld_contacts/photo/{cid}: la foto JPEG di un contatto (si legge solo con il token)."""
+
+    url = "/api/ld_contacts/photo/{cid}"
+    name = "api:ld_contacts:photo"
+
+    async def get(self, request: web.Request, cid: str) -> web.Response:
+        if not ID_RE.match(cid):
+            return web.Response(status=400)
+        path = self.data.photo_path(cid)
+        hass = self.data.hass
+        if not await hass.async_add_executor_job(path.exists):
+            return web.Response(status=404)
+        body = await hass.async_add_executor_job(path.read_bytes)
+        return web.Response(body=body, content_type="image/jpeg")
+
+    async def put(self, request: web.Request, cid: str) -> web.Response:
+        if not ID_RE.match(cid):
+            return web.Response(status=400)
+        body = await request.read()
+        if not body:
+            return web.Response(status=400)
+        if len(body) > MAX_PHOTO_BYTES:
+            return web.Response(status=413)
+        await self.data.hass.async_add_executor_job(_write_photo, self.data.photo_path(cid), body)
+        return self.json({"ok": True})
+
+
+async def async_setup(hass: HomeAssistant, config: dict) -> bool:
+    """Carica i contatti salvati, registra le API e il servizio ld_contacts.update_contact."""
+    data = LdContacts(hass)
+    await data.async_load()
+    hass.data[DOMAIN] = data
+
+    hass.http.register_view(PushView(data))
+    hass.http.register_view(ChangesView(data))
+    hass.http.register_view(PhotoView(data))
+
+    async def handle_update(call: ServiceCall) -> None:
+        cid = str(call.data["id"])
+        old = data.contacts.get(cid)
+        if old is None:
+            raise HomeAssistantError(
+                f"Contatto {cid} non trovato: si modificano solo i contatti che ci sono nel telefono"
+            )
+        # i campi passati sostituiscono quelli di prima (le liste, come «phones», vanno passate per intero)
+        merged = {**old.get("data", {}), **call.data["data"]}
+        data.contacts[cid] = {
+            "data": merged,
+            "rev": _now_ms(),
+            "origin": "ha",
+            "photo": old.get("photo", False),
+        }
+        await data.async_save()
+
+    hass.services.async_register(DOMAIN, SERVICE_UPDATE, handle_update, schema=UPDATE_SCHEMA)
+    data.publish_state()
+    _LOGGER.info("LD Contacts pronto: %d contatti", len(data.contacts))
+    return True
