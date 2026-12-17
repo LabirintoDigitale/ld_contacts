@@ -32,8 +32,9 @@ _LOGGER = logging.getLogger(__name__)
 # Nessuna opzione in configuration.yaml: basta la riga «ld_contacts:».
 CONFIG_SCHEMA = cv.empty_config_schema(DOMAIN)
 
-# versione 2: i contatti sono raggruppati per utente (id utente di Home Assistant)
-STORE_VERSION = 2
+# Resta 1: cambiarla senza una funzione di migrazione fa fallire il caricamento dello storage.
+# La forma dei dati (contatti per utente) si riconosce dal contenuto, vedi LdContacts.async_load.
+STORE_VERSION = 1
 # contatti salvati dalla versione 1 (senza utente): vanno al primo utente che sincronizza
 LEGACY_OWNER = "_legacy"
 SERVICE_UPDATE = "update_contact"
