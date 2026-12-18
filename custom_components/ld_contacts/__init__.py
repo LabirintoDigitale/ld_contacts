@@ -8,6 +8,7 @@ Non si creano né si cancellano contatti da Home Assistant: quelli li decide il 
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import shutil
@@ -44,7 +45,8 @@ ID_RE = re.compile(r"^\d{1,20}$")
 MAX_PHOTO_BYTES = 2_000_000
 PANEL_URL_PATH = "ld_contacts"
 PANEL_URL_PATH_JS = "/ld_contacts_panel/ld-contacts-panel.js"
-PANEL_VERSION = "1.0.5"
+# la versione del pannello è quella del manifest: cambia con ogni release, così il browser non tiene il pannello vecchio
+PANEL_VERSION = json.loads((Path(__file__).parent / "manifest.json").read_text(encoding="utf-8"))["version"]
 
 UPDATE_SCHEMA = vol.Schema(
     {
