@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import re
+import shutil
 import time
 from pathlib import Path
 from typing import Any
@@ -71,6 +72,12 @@ def _remove_photos(paths: list[Path]) -> None:
             path.unlink(missing_ok=True)
 
 
+def _remove_photo_dirs(dirs: list[Path]) -> None:
+    for folder in dirs:
+        if folder.exists():
+            shutil.rmtree(folder, ignore_errors=True)
+
+
 def _move_dir(src: Path, dst: Path) -> None:
     if src.exists() and not dst.exists():
         src.rename(dst)
@@ -124,6 +131,30 @@ class LdContacts:
 
     def photo_path(self, owner: str, cid: str) -> Path:
         return self.photo_root / owner / f"{cid}.jpg"
+
+    def owners(self) -> list[tuple[str, str]]:
+        """Utenti con una rubrica: (id, nome da mostrare con il numero di contatti)."""
+        out = []
+        for owner in sorted(set(self.contacts) | set(self.names)):
+            if owner == LEGACY_OWNER:
+                label = "Senza utente (versione precedente)"
+            else:
+                label = self.names.get(owner) or owner
+            count = len(self.contacts.get(owner, {}))
+            out.append((owner, f"{label} ({count} contatti)"))
+        return sorted(out, key=lambda item: item[1].casefold())
+
+    async def async_clear(self, owners: list[str]) -> int:
+        """Cancella da Home Assistant le rubriche scelte. Non tocca il telefono: al sync può rimandarle."""
+        removed = 0
+        for owner in owners:
+            removed += len(self.contacts.pop(owner, {}))
+            self.names.pop(owner, None)
+        await self.hass.async_add_executor_job(
+            _remove_photo_dirs, [self.photo_root / owner for owner in owners]
+        )
+        await self.async_save()
+        return removed
 
     def publish_state(self) -> None:
         everyone = [c for mine in self.contacts.values() for c in mine.values()]

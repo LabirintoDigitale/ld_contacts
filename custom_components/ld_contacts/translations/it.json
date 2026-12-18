@@ -9,5 +9,25 @@
     "abort": {
       "already_configured": "Già configurato."
     }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Cancella rubriche salvate",
+        "description": "Cancella da Home Assistant le rubriche scelte. Il telefono non viene toccato, ma al prossimo sync i contatti possono tornare.",
+        "data": {
+          "utenti": "Rubriche da cancellare",
+          "conferma": "Confermo la cancellazione"
+        }
+      }
+    },
+    "error": {
+      "not_confirmed": "Spunta «Confermo la cancellazione» per continuare.",
+      "nothing_selected": "Scegli almeno una rubrica."
+    },
+    "abort": {
+      "no_contacts": "Non ci sono rubriche salvate.",
+      "not_loaded": "L'integrazione non è ancora pronta. Riprova tra poco."
+    }
   }
 }

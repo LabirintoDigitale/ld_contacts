@@ -9,5 +9,25 @@
     "abort": {
       "already_configured": "Already set up."
     }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Delete saved address books",
+        "description": "Deletes the chosen address books from Home Assistant. The phone is not touched, but at the next sync the contacts may come back.",
+        "data": {
+          "utenti": "Address books to delete",
+          "conferma": "I confirm the deletion"
+        }
+      }
+    },
+    "error": {
+      "not_confirmed": "Tick «I confirm the deletion» to continue.",
+      "nothing_selected": "Choose at least one address book."
+    },
+    "abort": {
+      "no_contacts": "There are no saved address books.",
+      "not_loaded": "The integration is not ready yet. Try again shortly."
+    }
   }
 }
