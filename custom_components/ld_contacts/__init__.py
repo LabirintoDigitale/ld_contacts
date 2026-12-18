@@ -326,6 +326,7 @@ def ws_list(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg
                 "phones": [p.get("number", "") for p in d.get("phones", []) if isinstance(p, dict)],
                 "emails": [e.get("address", "") for e in d.get("emails", []) if isinstance(e, dict)],
                 "company": d.get("company", ""),
+                "sources": [str(x) for x in d.get("sources", []) if x],
                 "photo": bool(c.get("photo")),
                 "origin": c.get("origin", "phone"),
                 "data": d,

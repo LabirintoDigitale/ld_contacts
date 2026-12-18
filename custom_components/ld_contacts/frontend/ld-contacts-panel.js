@@ -205,6 +205,7 @@ class LdContactsPanel extends HTMLElement {
       box.appendChild(field("Telefoni", selected.phones.join("\n") || "—"));
       box.appendChild(field("Email", selected.emails.join("\n") || "—"));
       if (selected.company) box.appendChild(field("Azienda", selected.company));
+      box.appendChild(field("Provenienza", (selected.sources || []).join(", ") || "—"));
       box.appendChild(field("Foto", selected.photo ? "sì" : "no"));
       box.appendChild(field("ID telefono", selected.id));
       detailCard.appendChild(box);
