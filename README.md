@@ -23,6 +23,10 @@ Installazione a mano: copia `custom_components/ld_contacts` in `/config/custom_c
 - Nella barra laterale compare **Contatti LD**: l'elenco dei contatti, con ricerca per nome, numero o email, e il dettaglio di quello selezionato.
 - `sensor.ld_contacts`: numero di contatti. Gli attributi dicono quante modifiche sono partite da Home Assistant,
   quanti hanno la foto e quando è stata l'ultima sincronizzazione.
+- **Lista nera**: seconda sezione del pannello con i numeri bloccati nell'app NaviSIP (data del blocco e, se il numero
+  è in rubrica, il nome). La lista arriva intera dal telefono quando cambia (`POST /api/ld_contacts/blocked`).
+- `sensor.ld_contacts_lista_nera`: quanti numeri bloccati; l'attributo `numeri` ha l'elenco (di tutti gli utenti, senza
+  doppioni), utile in un'automazione o per passarlo al centralino.
 - Le foto restano in `/config/ld_contacts/photos/<id>.jpg`, e si leggono solo con il token
   (`/api/ld_contacts/photo/<id>`).
 

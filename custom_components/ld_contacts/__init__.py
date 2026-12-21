@@ -4,6 +4,8 @@ Ogni rubrica appartiene a un utente di Home Assistant: l'utente è quello del to
 sincronizza (API /api/ld_contacts/...). Ogni utente vede solo la sua rubrica.
 Le modifiche fatte con il servizio ld_contacts.update_contact tornano sul telefono al giro successivo.
 Non si creano né si cancellano contatti da Home Assistant: quelli li decide il telefono.
+L'app manda anche la sua lista nera (numeri bloccati): si vede nel pannello, sezione «Lista nera»,
+e in sensor.ld_contacts_lista_nera (attributo «numeri»), utile per automazioni o per il centralino.
 """
 
 from __future__ import annotations
@@ -42,6 +44,9 @@ LEGACY_OWNER = "_legacy"
 SERVICE_UPDATE = "update_contact"
 # id del contatto nel telefono: sono numeri (l'id grezzo della rubrica Android)
 ID_RE = re.compile(r"^\d{1,20}$")
+# numero della lista nera: cifre, con eventuale + davanti (spazi e trattini si tolgono)
+NUMBER_RE = re.compile(r"^\+?\d{3,20}$")
+MAX_BLOCKED = 5000
 MAX_PHOTO_BYTES = 2_000_000
 PANEL_URL_PATH = "ld_contacts"
 PANEL_URL_PATH_JS = "/ld_contacts_panel/ld-contacts-panel.js"
@@ -104,6 +109,8 @@ class LdContacts:
         self.store: Store = Store(hass, STORE_VERSION, DOMAIN)
         self.contacts: dict[str, dict[str, dict[str, Any]]] = {}
         self.names: dict[str, str] = {}
+        # lista nera per utente: [{"number": "+39...", "time": ms}]
+        self.blocked: dict[str, list[dict[str, Any]]] = {}
         self.photo_root = Path(hass.config.path(DOMAIN, "photos"))
         self.last_sync = ""
 
@@ -115,9 +122,12 @@ class LdContacts:
             raw = {LEGACY_OWNER: raw}
         self.contacts = raw
         self.names = stored.get("names", {})
+        self.blocked = stored.get("blocked", {})
 
     async def async_save(self) -> None:
-        await self.store.async_save({"contacts": self.contacts, "names": self.names})
+        await self.store.async_save(
+            {"contacts": self.contacts, "names": self.names, "blocked": self.blocked}
+        )
         self.publish_state()
 
     def of(self, owner: str) -> dict[str, dict[str, Any]]:
@@ -137,13 +147,15 @@ class LdContacts:
     def owners(self) -> list[tuple[str, str]]:
         """Utenti con una rubrica: (id, nome da mostrare con il numero di contatti)."""
         out = []
-        for owner in sorted(set(self.contacts) | set(self.names)):
+        for owner in sorted(set(self.contacts) | set(self.names) | set(self.blocked)):
             if owner == LEGACY_OWNER:
                 label = "Senza utente (versione precedente)"
             else:
                 label = self.names.get(owner) or owner
             count = len(self.contacts.get(owner, {}))
-            out.append((owner, f"{label} ({count} contatti)"))
+            jail = len(self.blocked.get(owner, []))
+            extra = f", {jail} in lista nera" if jail else ""
+            out.append((owner, f"{label} ({count} contatti{extra})"))
         return sorted(out, key=lambda item: item[1].casefold())
 
     async def async_clear(self, owners: list[str]) -> int:
@@ -152,6 +164,7 @@ class LdContacts:
         for owner in owners:
             removed += len(self.contacts.pop(owner, {}))
             self.names.pop(owner, None)
+            self.blocked.pop(owner, None)
         await self.hass.async_add_executor_job(
             _remove_photo_dirs, [self.photo_root / owner for owner in owners]
         )
@@ -170,8 +183,24 @@ class LdContacts:
                 "ultima_sincronizzazione": self.last_sync,
                 "con_foto": sum(1 for c in everyone if c.get("photo")),
                 "utenti": sum(1 for mine in self.contacts.values() if mine),
+                "lista_nera": len(self.all_blocked()),
             },
         )
+        numbers = self.all_blocked()
+        self.hass.states.async_set(
+            f"sensor.{DOMAIN}_lista_nera",
+            str(len(numbers)),
+            {
+                "friendly_name": "Contatti LD lista nera",
+                "icon": "mdi:phone-cancel",
+                "numeri": numbers,
+                "ultima_sincronizzazione": self.last_sync,
+            },
+        )
+
+    def all_blocked(self) -> list[str]:
+        """Tutti i numeri bloccati, di tutti gli utenti, senza doppioni."""
+        return sorted({b["number"] for mine in self.blocked.values() for b in mine if b.get("number")})
 
 
 class _LdView(HomeAssistantView):
@@ -234,6 +263,46 @@ class PushView(_LdView):
         data.last_sync = time.strftime("%Y-%m-%d %H:%M:%S")
         await data.async_save()
         return self.json({"ok": True, "contacts": len(mine)})
+
+
+class BlockedView(_LdView):
+    """POST /api/ld_contacts/blocked: la lista nera intera del telefono, {"blocked": [{"number", "time"}]}."""
+
+    url = "/api/ld_contacts/blocked"
+    name = "api:ld_contacts:blocked"
+
+    async def post(self, request: web.Request) -> web.Response:
+        owner = _owner_id(request)
+        if owner is None:
+            return web.Response(status=401)
+        try:
+            body = await request.json()
+        except ValueError:
+            return web.Response(status=400)
+        items = body.get("blocked") if isinstance(body, dict) else None
+        if not isinstance(items, list):
+            return web.Response(status=400)
+        out: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for item in items[:MAX_BLOCKED]:
+            if not isinstance(item, dict):
+                continue
+            number = re.sub(r"[\s\-./()]", "", str(item.get("number", "")))
+            if not NUMBER_RE.match(number) or number in seen:
+                continue
+            seen.add(number)
+            try:
+                when = int(item.get("time", 0))
+            except (TypeError, ValueError):
+                when = 0
+            out.append({"number": number, "time": when})
+        out.sort(key=lambda b: b["time"], reverse=True)
+        data = self.data
+        data.names[owner] = request["hass_user"].name or ""
+        data.blocked[owner] = out
+        data.last_sync = time.strftime("%Y-%m-%d %H:%M:%S")
+        await data.async_save()
+        return self.json({"ok": True, "blocked": len(out)})
 
 
 class ChangesView(_LdView):
@@ -337,7 +406,12 @@ def ws_list(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg
     rows.sort(key=lambda r: r["name"].casefold())
     connection.send_result(
         msg["id"],
-        {"contacts": rows, "last_sync": data.last_sync, "utente": user.name or ""},
+        {
+            "contacts": rows,
+            "blocked": data.blocked.get(user.id, []),
+            "last_sync": data.last_sync,
+            "utente": user.name or "",
+        },
     )
 
 
@@ -375,6 +449,7 @@ async def _async_setup_once(hass: HomeAssistant) -> None:
 
     hass.http.register_view(PushView(data))
     hass.http.register_view(ChangesView(data))
+    hass.http.register_view(BlockedView(data))
     hass.http.register_view(PhotoView(data))
     await _async_register_panel(hass)
 
@@ -427,4 +502,5 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Alla disattivazione toglie il sensore; API e pannello restano registrati fino al riavvio."""
     hass.states.async_remove(f"sensor.{DOMAIN}")
+    hass.states.async_remove(f"sensor.{DOMAIN}_lista_nera")
     return True

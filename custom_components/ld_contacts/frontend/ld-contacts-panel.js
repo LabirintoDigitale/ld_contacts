@@ -1,5 +1,6 @@
 // Pannello «Contatti LD» nella barra laterale di Home Assistant.
 // Elenco dei contatti del telefono (app NaviSIP), ricerca e dettaglio del contatto selezionato.
+// Seconda sezione «Lista nera»: i numeri bloccati nell'app, con la data del blocco.
 // Nessun build: un custom element semplice. Tutti i testi arrivano dal websocket e vengono
 // inseriti con textContent, quindi non vengono mai interpretati come HTML.
 
@@ -28,6 +29,13 @@ const STYLE = `
   .tag { display: inline-block; font-size: 12px; padding: 2px 8px; border-radius: 12px; background: var(--secondary-background-color); margin-left: 6px; }
   .empty { padding: 24px 16px; color: var(--secondary-text-color); }
   .error { padding: 16px; color: var(--error-color, #b00020); }
+  .tabs { display: flex; gap: 8px; margin: 0 0 16px; flex-wrap: wrap; }
+  .tab { border: 1px solid var(--divider-color); background: var(--card-background-color); color: inherit; cursor: pointer; font: inherit; padding: 8px 16px; border-radius: 18px; }
+  .tab.active { background: var(--primary-color); border-color: var(--primary-color); color: var(--text-primary-color, #fff); }
+  .jail { display: flex; align-items: center; gap: 12px; padding: 10px 16px; border-bottom: 1px solid var(--divider-color); }
+  .jail ha-icon { color: var(--error-color, #b00020); flex: none; }
+  .jail .num { font-size: 15px; }
+  .jail .meta { display: block; font-size: 12px; opacity: 0.75; margin-top: 2px; }
   [hidden] { display: none !important; }
 `;
 
@@ -52,6 +60,8 @@ class LdContactsPanel extends HTMLElement {
     this._hass = null;
     this._built = false;
     this._contacts = [];
+    this._blocked = [];
+    this._tab = "contacts";
     this._lastSync = "";
     this._selected = null;
     this._query = "";
@@ -113,6 +123,7 @@ class LdContactsPanel extends HTMLElement {
     try {
       const res = await this._hass.callWS({ type: "ld_contacts/list" });
       this._contacts = res.contacts || [];
+      this._blocked = res.blocked || [];
       this._lastSync = res.last_sync || "";
       this._user = res.utente || "";
       this._loaded = true;
@@ -149,11 +160,29 @@ class LdContactsPanel extends HTMLElement {
       this._body.appendChild(el("div", "card empty", "Caricamento…"));
       return;
     }
+    const tabs = el("div", "tabs");
+    for (const [key, label] of [
+      ["contacts", `Contatti (${this._contacts.length})`],
+      ["blocked", `Lista nera (${this._blocked.length})`],
+    ]) {
+      const t = el("button", "tab" + (this._tab === key ? " active" : ""), label);
+      t.addEventListener("click", () => {
+        this._tab = key;
+        this._query = "";
+        this._render();
+      });
+      tabs.appendChild(t);
+    }
+    this._body.appendChild(tabs);
+    if (this._tab === "blocked") {
+      this._renderBlocked();
+      return;
+    }
+
     if (!this._contacts.length) {
       this._body.appendChild(el("div", "card empty", "Nessun contatto. Attiva la rubrica nell'app NaviSIP."));
       return;
     }
-
     const shown = this._filtered();
     if (!shown.some((c) => c.id === this._selected)) {
       this._selected = shown.length ? shown[0].id : null;
@@ -164,21 +193,7 @@ class LdContactsPanel extends HTMLElement {
 
     const listCard = el("div", "card");
     listCard.appendChild(el("h2", null, `Contatti (${shown.length})`));
-    const search = document.createElement("input");
-    search.type = "search";
-    search.className = "search";
-    search.placeholder = "Cerca per nome, numero o email";
-    search.value = this._query;
-    search.addEventListener("input", () => {
-      this._query = search.value;
-      this._render();
-      const again = this.shadowRoot.querySelector(".search");
-      if (again) {
-        again.focus();
-        again.setSelectionRange(again.value.length, again.value.length);
-      }
-    });
-    listCard.appendChild(search);
+    listCard.appendChild(this._searchBox("Cerca per nome, numero o email"));
 
     if (!shown.length) {
       listCard.appendChild(el("div", "empty", "Nessun risultato."));
@@ -213,6 +228,61 @@ class LdContactsPanel extends HTMLElement {
     grid.appendChild(detailCard);
 
     this._body.appendChild(grid);
+  }
+
+  // Stesso numero: ultime 9 cifre uguali (con o senza +39 davanti), come fa l'app.
+  _contactFor(number) {
+    const tail = String(number).replace(/\D/g, "").slice(-9);
+    if (tail.length < 7) return null;
+    return this._contacts.find((c) => (c.phones || []).some((p) => String(p).replace(/\D/g, "").slice(-9) === tail)) || null;
+  }
+
+  _searchBox(placeholder) {
+    const search = document.createElement("input");
+    search.type = "search";
+    search.className = "search";
+    search.placeholder = placeholder;
+    search.value = this._query;
+    search.addEventListener("input", () => {
+      this._query = search.value;
+      this._render();
+      const again = this.shadowRoot.querySelector(".search");
+      if (again) {
+        again.focus();
+        again.setSelectionRange(again.value.length, again.value.length);
+      }
+    });
+    return search;
+  }
+
+  _renderBlocked() {
+    const card = el("div", "card");
+    const q = this._query.replace(/[\s\-./()]/g, "");
+    const shown = q ? this._blocked.filter((b) => String(b.number).includes(q)) : this._blocked;
+    card.appendChild(el("h2", null, `Lista nera (${shown.length})`));
+    if (!this._blocked.length) {
+      card.appendChild(el("div", "empty", "Nessun numero bloccato. Si blocca dall'app NaviSIP (registro chiamate o impostazioni)."));
+      this._body.appendChild(card);
+      return;
+    }
+    card.appendChild(this._searchBox("Cerca un numero"));
+    if (!shown.length) card.appendChild(el("div", "empty", "Nessun risultato."));
+    for (const b of shown) {
+      const row = el("div", "jail");
+      const icon = document.createElement("ha-icon");
+      icon.setAttribute("icon", "mdi:phone-cancel");
+      row.appendChild(icon);
+      const text = el("div");
+      text.appendChild(el("span", "num", b.number));
+      const parts = [];
+      if (b.time) parts.push("bloccato il " + new Date(b.time).toLocaleString("it-IT", { dateStyle: "short", timeStyle: "short" }));
+      const c = this._contactFor(b.number);
+      if (c) parts.push("in rubrica: " + c.name);
+      if (parts.length) text.appendChild(el("span", "meta", parts.join(" · ")));
+      row.appendChild(text);
+      card.appendChild(row);
+    }
+    this._body.appendChild(card);
   }
 }
 
