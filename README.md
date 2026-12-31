@@ -30,6 +30,13 @@ Installazione a mano: copia `custom_components/ld_contacts` in `/config/custom_c
 - Le foto restano in `/config/ld_contacts/photos/<id>.jpg`, e si leggono solo con il token
   (`/api/ld_contacts/photo/<id>`).
 
+## Backup delle impostazioni di NaviSIP
+
+Dall'app: Configurazione → Sistema → **Backup e ripristino**. Il salvataggio e il ripristino sono sempre a mano.
+I backup restano in `/config/ld_contacts/backups/<id utente>/`, gli ultimi 5 per utente. Sono cifrati sul telefono con
+una password scelta nell'app: Home Assistant non la conosce, e senza password non si possono aprire.
+Su un telefono nuovo basta scrivere indirizzo e token (dello stesso utente) e scegliere il backup da ripristinare.
+
 ## Più utenti
 
 Ogni rubrica appartiene all'utente di Home Assistant con cui l'app sincronizza (il token): l'app non deve dichiarare il nome, lo capisce Home Assistant. Ogni utente vede nel pannello solo la propria rubrica, e le rubriche di utenti diversi restano separate anche con lo stesso id del telefono.

@@ -6,6 +6,8 @@ Le modifiche fatte con il servizio ld_contacts.update_contact tornano sul telefo
 Non si creano né si cancellano contatti da Home Assistant: quelli li decide il telefono.
 L'app manda anche la sua lista nera (numeri bloccati): si vede nel pannello, sezione «Lista nera»,
 e in sensor.ld_contacts_lista_nera (attributo «numeri»), utile per automazioni o per il centralino.
+Conserva anche i backup delle impostazioni di NaviSIP (/api/ld_contacts/backups): l'app li manda già
+cifrati con una password che Home Assistant non conosce, e ogni utente vede solo i suoi.
 """
 
 from __future__ import annotations
@@ -48,6 +50,13 @@ ID_RE = re.compile(r"^\d{1,20}$")
 NUMBER_RE = re.compile(r"^\+?\d{3,20}$")
 MAX_BLOCKED = 5000
 MAX_PHOTO_BYTES = 2_000_000
+# backup delle impostazioni di NaviSIP: quanti se ne tengono per utente e quanto può essere grande uno
+MAX_BACKUPS = 5
+MAX_BACKUP_BYTES = 60_000_000
+# il file comincia sempre così (vedi Backup.kt in NaviSIP): si rifiuta tutto il resto
+BACKUP_MAGIC = b"NSB1"
+# id del backup: l'ora in cui è arrivato, in millisecondi
+BACKUP_ID_RE = re.compile(r"^\d{13}$")
 PANEL_URL_PATH = "ld_contacts"
 PANEL_URL_PATH_JS = "/ld_contacts_panel/ld-contacts-panel.js"
 # la versione del pannello è quella del manifest: cambia con ogni release, così il browser non tiene il pannello vecchio
@@ -90,6 +99,52 @@ def _move_dir(src: Path, dst: Path) -> None:
         src.rename(dst)
 
 
+def _list_backups(folder: Path) -> list[dict[str, Any]]:
+    """I backup di una cartella, dal più recente. Le descrizioni sono nel file .json accanto."""
+    out = []
+    for path in folder.glob("*.nsb"):
+        if not BACKUP_ID_RE.match(path.stem):
+            continue
+        try:
+            info = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            info = {}
+        out.append(
+            {
+                "id": path.stem,
+                "time": int(path.stem),
+                "size": path.stat().st_size,
+                "device": str(info.get("device", "")),
+                "version": str(info.get("version", "")),
+            }
+        )
+    return sorted(out, key=lambda b: b["time"], reverse=True)
+
+
+def _write_backup(folder: Path, body: bytes, info: dict[str, str]) -> str:
+    """Salva un backup e toglie i più vecchi oltre MAX_BACKUPS."""
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = _now_ms()
+    while (folder / f"{stamp}.nsb").exists():
+        stamp += 1
+    # prima su un file provvisorio: un'interruzione non lascia un backup a metà
+    tmp = folder / f"{stamp}.tmp"
+    tmp.write_bytes(body)
+    (folder / f"{stamp}.json").write_text(json.dumps(info), encoding="utf-8")
+    tmp.rename(folder / f"{stamp}.nsb")
+    for old in _list_backups(folder)[MAX_BACKUPS:]:
+        for suffix in ("nsb", "json"):
+            (folder / f"{old['id']}.{suffix}").unlink(missing_ok=True)
+    return str(stamp)
+
+
+def _read_backup(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
 def _owner_id(request: web.Request) -> str | None:
     """L'utente di Home Assistant del token con cui arriva la richiesta."""
     user = request.get("hass_user")
@@ -112,6 +167,7 @@ class LdContacts:
         # lista nera per utente: [{"number": "+39...", "time": ms}]
         self.blocked: dict[str, list[dict[str, Any]]] = {}
         self.photo_root = Path(hass.config.path(DOMAIN, "photos"))
+        self.backup_root = Path(hass.config.path(DOMAIN, "backups"))
         self.last_sync = ""
 
     async def async_load(self) -> None:
@@ -371,6 +427,63 @@ class PhotoView(_LdView):
         return self.json({"ok": True})
 
 
+class BackupsView(_LdView):
+    """/api/ld_contacts/backups: GET = elenco dei backup dell'utente, POST = un backup nuovo (cifrato dall'app)."""
+
+    url = "/api/ld_contacts/backups"
+    name = "api:ld_contacts:backups"
+
+    async def get(self, request: web.Request) -> web.Response:
+        owner = _owner_id(request)
+        if owner is None:
+            return web.Response(status=401)
+        rows = await self.data.hass.async_add_executor_job(
+            _list_backups, self.data.backup_root / owner
+        )
+        return self.json({"backups": rows, "max": MAX_BACKUPS})
+
+    async def post(self, request: web.Request) -> web.Response:
+        owner = _owner_id(request)
+        if owner is None:
+            return web.Response(status=401)
+        # a pezzi: request.read() si ferma al limite generale di Home Assistant (16 MB)
+        body = bytearray()
+        async for chunk in request.content.iter_chunked(65536):
+            body.extend(chunk)
+            if len(body) > MAX_BACKUP_BYTES:
+                return web.Response(status=413)
+        if not body.startswith(BACKUP_MAGIC):
+            return web.Response(status=400)
+        info = {
+            "device": request.query.get("device", "")[:80],
+            "version": request.query.get("version", "")[:40],
+        }
+        bid = await self.data.hass.async_add_executor_job(
+            _write_backup, self.data.backup_root / owner, bytes(body), info
+        )
+        return self.json({"ok": True, "id": bid})
+
+
+class BackupView(_LdView):
+    """GET /api/ld_contacts/backups/{bid}: il contenuto di un backup dell'utente, com'è arrivato (cifrato)."""
+
+    url = "/api/ld_contacts/backups/{bid}"
+    name = "api:ld_contacts:backup"
+
+    async def get(self, request: web.Request, bid: str) -> web.Response:
+        owner = _owner_id(request)
+        if owner is None:
+            return web.Response(status=401)
+        if not BACKUP_ID_RE.match(bid):
+            return web.Response(status=400)
+        body = await self.data.hass.async_add_executor_job(
+            _read_backup, self.data.backup_root / owner / f"{bid}.nsb"
+        )
+        if body is None:
+            return web.Response(status=404)
+        return web.Response(body=body, content_type="application/octet-stream")
+
+
 def _display_name(d: dict[str, Any]) -> str:
     if d.get("name"):
         return str(d["name"])
@@ -451,6 +564,8 @@ async def _async_setup_once(hass: HomeAssistant) -> None:
     hass.http.register_view(ChangesView(data))
     hass.http.register_view(BlockedView(data))
     hass.http.register_view(PhotoView(data))
+    hass.http.register_view(BackupsView(data))
+    hass.http.register_view(BackupView(data))
     await _async_register_panel(hass)
 
     async def handle_update(call: ServiceCall) -> None:
