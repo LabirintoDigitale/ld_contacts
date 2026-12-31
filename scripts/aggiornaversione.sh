@@ -30,5 +30,9 @@ fi
 git tag "$TAG"
 git push -q origin HEAD:main
 git push -q origin "$TAG"
-gh release create "$TAG" --title "$TAG" --generate-notes
-echo "Release $TAG pubblicata."
+if command -v gh >/dev/null 2>&1; then
+  gh release create "$TAG" --title "$TAG" --generate-notes
+  echo "Release $TAG pubblicata."
+else
+  echo "gh non installato: tag $TAG pubblicato. Crea la release a mano su https://github.com/LabirintoDigitale/ld_contacts/releases/new (scegli il tag $TAG, Generate release notes, Publish release)."
+fi
